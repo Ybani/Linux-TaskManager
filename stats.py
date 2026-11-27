@@ -5,7 +5,6 @@ from models import SystemStats
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 
-
 def read_cpu_times():
     with open("/proc/stat") as f:
         parts = f.readline().split()[1:]
@@ -15,12 +14,23 @@ def read_cpu_times():
     return total, idle
 
 
+def read_all_cpu_times():
+    rows = []
+    with open("/proc/stat") as f:
+        for line in f:
+            if not line.startswith("cpu"):
+                break
+            rows.append([int(x) for x in line.split()[1:9]])
+    return rows
+
+
 class CpuMonitor:
 
     def __init__(self):
         self._prev_total, self._prev_idle = read_cpu_times()
         self._prev_proc_ticks = {}
         self._prev_time = time.monotonic()
+        self._prev_cores = read_all_cpu_times()
 
     def system_cpu_percent(self):
         total, idle = read_cpu_times()
@@ -49,6 +59,21 @@ class CpuMonitor:
         self._prev_proc_ticks = current
         return processes
 
+    def core_usage(self):
+        current = read_all_cpu_times()
+        result = []
+        for prev, now in zip(self._prev_cores[1:], current[1:]):
+            d = [n - p for n, p in zip(now, prev)]
+            total = sum(d)
+            if total <= 0:
+                result.append((0.0, 0.0, 0.0, 0.0))
+                continue
+            user, nice, system, idle, iowait, irq, softirq, steal = d
+            result.append((user / total, nice / total,
+                           (system + irq + softirq) / total,
+                           (iowait + steal) / total))
+        self._prev_cores = current
+        return result
 
 
 def read_meminfo():
@@ -99,7 +124,6 @@ def get_system_stats(monitor, task_count):
     )
 
 
-
 if __name__ == "__main__":
     from collector import get_processes
 
@@ -116,14 +140,14 @@ if __name__ == "__main__":
 
             print("\033[2J\033[H", end="")
             print(f"CPU {s.cpu_percent:5.1f}%   "
-                  f"Mem {s.mem_used_kb/1024:.0f}/{s.mem_total_kb/1024:.0f} MB   "
-                  f"Swap {s.swap_used_kb/1024:.0f}/{s.swap_total_kb/1024:.0f} MB")
+                  f"Mem {s.mem_used_kb / 1024:.0f}/{s.mem_total_kb / 1024:.0f} MB   "
+                  f"Swap {s.swap_used_kb / 1024:.0f}/{s.swap_total_kb / 1024:.0f} MB")
             print(f"Uptime {format_uptime(s.uptime_s)}   "
                   f"Load {s.load_avg[0]:.2f} {s.load_avg[1]:.2f} {s.load_avg[2]:.2f}   "
                   f"Tasks {s.task_count}\n")
             print(f"{'PID':>7} {'CPU%':>6} {'MEM(MB)':>8}  NAME")
             for p in sorted(procs, key=lambda p: p.cpu_percent, reverse=True)[:10]:
                 print(f"{p.pid:>7} {p.cpu_percent:>6.1f} "
-                      f"{p.mem_rss_kb/1024:>8.1f}  {p.name}")
+                      f"{p.mem_rss_kb / 1024:>8.1f}  {p.name}")
     except KeyboardInterrupt:
         pass
