@@ -1,13 +1,16 @@
 import os
 
 import gi
+
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Pango", "1.0")
-from gi.repository import Adw, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 import apps
-from actions import kill_process
+import details
+from actions import kill_process, set_priority
 
 N_CPU = os.cpu_count() or 1
 COL_ICON, COL_NAME, COL_USER, COL_CPU, COL_MEM, COL_PID = range(6)
@@ -18,7 +21,6 @@ def fmt_mem(mib):
 
 
 class ProcessView(Gtk.Box):
-    """Apps / All Processes list with search and signal buttons."""
 
     def __init__(self, notify):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -26,16 +28,19 @@ class ProcessView(Gtk.Box):
         self.mode = "apps"
         self.query = ""
         self.procs = []
-        self.nodes = {}          # key -> [TreeIter, parent key]
+        self.nodes = {}
 
-        # name, then icon name, user, cpu %, memory MiB, pid (0 = app group row)
-        self.store = Gtk.TreeStore(str, str, str, float, float, int)
+        self.store = Gtk.TreeStore(GObject.TYPE_OBJECT, str, str, float, float, int)
         self.store.set_sort_column_id(COL_CPU, Gtk.SortType.DESCENDING)
         self.view = Gtk.TreeView(model=self.store, enable_search=False)
         self._add_columns()
         self.view.get_selection().connect("changed", self._on_selection)
+        self._build_menu()
+        click = Gtk.GestureClick(button=3)
+        click.connect("pressed", self._on_right_click)
+        self.view.add_controller(click)
+        self.view.connect("row-activated", self._on_row_activated)
 
-        # Top row: Apps | All Processes, and the search box
         self.apps_btn = Gtk.ToggleButton(label="Apps", active=True)
         self.all_btn = Gtk.ToggleButton(label="All Processes", group=self.apps_btn)
         self.apps_btn.connect("toggled", self._on_mode)
@@ -53,7 +58,6 @@ class ProcessView(Gtk.Box):
         self.append(Gtk.ScrolledWindow(child=self.view, min_content_height=420,
                                        css_classes=["card"]))
 
-        # Bottom row: action buttons
         self.end_btn = Gtk.Button(label="End Process",
                                   css_classes=["destructive-action"])
         self.end_btn.connect("clicked", lambda b: self._act("TERM", "End"))
@@ -69,15 +73,13 @@ class ProcessView(Gtk.Box):
             buttons.append(b)
         self.append(buttons)
 
-    # ---------- columns ----------
-
     def _add_columns(self):
         icon = Gtk.CellRendererPixbuf(xpad=4)
         text = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
         name = Gtk.TreeViewColumn("Name")
         name.pack_start(icon, False)
         name.pack_start(text, True)
-        name.add_attribute(icon, "icon-name", COL_ICON)
+        name.add_attribute(icon, "gicon", COL_ICON)
         name.add_attribute(text, "text", COL_NAME)
         name.set_expand(True)
         name.set_resizable(True)
@@ -95,12 +97,11 @@ class ProcessView(Gtk.Box):
         if fmt:
             def show(col, cell, model, it, data, col_id=col_id, fmt=fmt):
                 cell.set_property("text", fmt(model.get_value(it, col_id)))
+
             column.set_cell_data_func(renderer, show)
         column.set_alignment(xalign)
         column.set_sort_column_id(col_id)
         self.view.append_column(column)
-
-    # ---------- feeding data ----------
 
     def update(self, procs):
         """Called every second with processes whose cpu_percent is filled in."""
@@ -123,21 +124,20 @@ class ProcessView(Gtk.Box):
                 or q in group_name.lower())
 
     @staticmethod
-    def _proc_values(p):
-        return ["", p.name, p.user, p.cpu_percent / N_CPU,
+    def _proc_values(p, icon=None):
+        return [icon, p.name, p.user, p.cpu_percent / N_CPU,
                 p.mem_rss_kb / 1024, p.pid]
 
     def _build_all(self):
-        """Process tree: a process sits under its parent."""
         procs = [p for p in self.procs if self._match(p)]
         pids = {p.pid for p in procs}
         want = {}
         for p in procs:
-            # PID 1 and 2 (init, kernel threads) would swallow everything,
-            # so their children are shown at the top level instead.
             nested = p.ppid in pids and p.ppid not in (0, 1, 2) and p.ppid != p.pid
             parent = ("p", p.ppid) if nested else None
-            want[("p", p.pid)] = (parent, self._proc_values(p))
+            gid = apps.group_of(p.pid)
+            icon = None if gid == apps.SYSTEM else apps.app_info(gid)[1]
+            want[("p", p.pid)] = (parent, self._proc_values(p, icon))
         return want
 
     def _build_apps(self):
@@ -158,10 +158,8 @@ class ProcessView(Gtk.Box):
         return want
 
     def _apply(self, want):
-        """Update the tree in place so expansion, selection and scroll survive."""
         nodes = self.nodes
 
-        # 1. Remove rows that vanished or moved to another parent
         gone = {k for k, (it, parent) in nodes.items()
                 if k not in want or want[k][0] != parent}
 
@@ -174,19 +172,18 @@ class ProcessView(Gtk.Box):
             return False
 
         for k in gone:
-            if not under_gone(k):          # removing a parent removes its subtree
+            if not under_gone(k):
                 self.store.remove(nodes[k][0])
         for k in gone:
             nodes.pop(k, None)
         changed = True
-        while changed:                      # forget children of removed rows
+        while changed:
             changed = False
             for k, (it, parent) in list(nodes.items()):
                 if parent is not None and parent not in nodes:
                     del nodes[k]
                     changed = True
 
-        # 2. Add new rows, parents before children
         added = set()
         pending = [k for k in want if k not in nodes]
         while pending:
@@ -206,17 +203,14 @@ class ProcessView(Gtk.Box):
                 break
             pending = rest
 
-        # 3. Refresh values of existing rows (only the ones that changed)
         for k, (parent_key, values) in want.items():
             if k in added or k not in nodes:
                 continue
             it = nodes[k][0]
-            for col, value in enumerate(values):
-                if self.store.get_value(it, col) != value:
-                    self.store.set_value(it, col, value)
+            for col in range(1, len(values)):
+                if self.store.get_value(it, col) != values[col]:
+                    self.store.set_value(it, col, values[col])
         return bool(added)
-
-    # ---------- user interaction ----------
 
     def _on_mode(self, button):
         self.mode = "apps" if self.apps_btn.get_active() else "all"
@@ -235,7 +229,6 @@ class ProcessView(Gtk.Box):
         self.end_btn.set_label("End App" if is_group else "End Process")
 
     def _selection(self):
-        """Return (pids, name, is_group) for the selected row."""
         model, it = self.view.get_selection().get_selected()
         if it is None:
             return [], "", False
@@ -243,7 +236,7 @@ class ProcessView(Gtk.Box):
         pid = model.get_value(it, COL_PID)
         if pid:
             return [pid], name, False
-        pids = []                           # an app row: all of its processes
+        pids = []
         child = model.iter_children(it)
         while child is not None:
             pids.append(model.get_value(child, COL_PID))
@@ -275,8 +268,126 @@ class ProcessView(Gtk.Box):
         else:
             run()
 
+    # ---------- context menu ----------
+
+    def _build_menu(self):
+        self.actions = Gio.SimpleActionGroup()
+        for name, callback in (
+                ("pause", lambda: self._act("STOP", "Pause")),
+                ("resume", lambda: self._act("CONT", "Resume")),
+                ("end", lambda: self._act("TERM", "End")),
+                ("kill", lambda: self._act("KILL", "Force quit", True)),
+                ("nice", self._ask_priority),
+                ("details", self._show_details),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda a, p, cb=callback: cb())
+            self.actions.add_action(action)
+        self.view.insert_action_group("proc", self.actions)
+
+        self.menu = Gio.Menu()
+        for items in (
+                (("Pause", "proc.pause"), ("Resume", "proc.resume")),
+                (("End", "proc.end"), ("Force Kill", "proc.kill")),
+                (("Change Priority…", "proc.nice"), ("Details…", "proc.details")),
+        ):
+            section = Gio.Menu()
+            for label, action_name in items:
+                section.append(label, action_name)
+            self.menu.append_section(None, section)
+
+    def _on_right_click(self, gesture, n_press, x, y):
+        bx, by = self.view.convert_widget_to_bin_window_coords(int(x), int(y))
+        hit = self.view.get_path_at_pos(bx, by)
+        if hit is None:
+            return
+        self.view.get_selection().select_path(hit[0])
+        _pids, _name, is_group = self._selection()
+        self.actions.lookup_action("details").set_enabled(not is_group)
+
+        popover = Gtk.PopoverMenu.new_from_model(self.menu)
+        popover.set_parent(self.view)
+        popover.set_has_arrow(False)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
+        popover.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        popover.popup()
+
+    def _on_row_activated(self, view, path, column):
+        model = view.get_model()
+        if model.get_value(model.get_iter(path), COL_PID):
+            self._show_details()  # double-click a process
+        elif view.row_expanded(path):  # double-click an app row
+            view.collapse_row(path)
+        else:
+            view.expand_row(path, False)
+
+    # ---------- priority and details ----------
+
+    def _ask_priority(self):
+        pids, name, is_group = self._selection()
+        if not pids:
+            self.notify("Select a process or an app first")
+            return
+        if is_group and name == apps.SYSTEM:
+            self.notify("Pick individual processes inside System Processes")
+            return
+        if not hasattr(Adw, "AlertDialog"):
+            self.notify("Changing priority needs libadwaita 1.5 or newer")
+            return
+
+        by_pid = {p.pid: p for p in self.procs}
+        current = by_pid[pids[0]].nice if pids[0] in by_pid else 0
+
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -20, 19, 1)
+        scale.set_digits(0)
+        scale.set_value(current)
+        scale.set_draw_value(True)
+        scale.set_value_pos(Gtk.PositionType.TOP)
+        scale.set_size_request(320, -1)
+        scale.add_mark(-20, Gtk.PositionType.BOTTOM, "Highest")
+        scale.add_mark(0, Gtk.PositionType.BOTTOM, "Normal")
+        scale.add_mark(19, Gtk.PositionType.BOTTOM, "Lowest")
+
+        dialog = Adw.AlertDialog(
+            heading=f"Priority of {name}",
+            body="Lower numbers get more CPU time. Raising a priority "
+                 "above normal needs administrator rights.")
+        dialog.set_extra_child(scale)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("apply", "Apply")
+        dialog.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("apply")
+        dialog.set_close_response("cancel")
+
+        def on_response(dlg, response):
+            if response != "apply":
+                return
+            nice = int(scale.get_value())
+            results = [set_priority(pid, nice) for pid in pids]
+            if len(pids) == 1:
+                self.notify(results[0][1])
+            else:
+                done = sum(1 for ok, _ in results if ok)
+                self.notify(f"Priority {nice} applied to {done} of {len(pids)} processes")
+
+        dialog.connect("response", on_response)
+        dialog.present(self.get_root())
+
+    def _show_details(self):
+        pids, name, is_group = self._selection()
+        if is_group or not pids:
+            self.notify("Select a single process to see its details")
+            return
+        data = details.get_details(pids[0])
+        if data is None:
+            self.notify("That process no longer exists")
+            return
+        DetailsWindow(self.get_root(), name, pids[0], data).present()
+
     def _confirm(self, heading, body, label, callback):
-        if not hasattr(Adw, "AlertDialog"):      # older libadwaita: no dialog
+        if not hasattr(Adw, "AlertDialog"):
             callback()
             return
         dialog = Adw.AlertDialog(heading=heading, body=body)
@@ -287,3 +398,32 @@ class ProcessView(Gtk.Box):
         dialog.set_close_response("cancel")
         dialog.connect("response", lambda d, r: callback() if r == "ok" else None)
         dialog.present(self.get_root())
+
+    class DetailsWindow(Adw.Window):
+        def __init__(self, parent, name, pid, sections):
+            super().__init__(transient_for=parent, modal=True,
+                             default_width=520, default_height=640,
+                             title=f"{name} ({pid})")
+            page = Adw.PreferencesPage()
+            for heading, rows in sections:
+                group = Adw.PreferencesGroup(title=heading)
+                for label, value in rows:
+                    group.add(Adw.ActionRow(
+                        title=GLib.markup_escape_text(str(label)),
+                        subtitle=GLib.markup_escape_text(str(value)),
+                        subtitle_selectable=True))
+                page.add(group)
+
+            view = Adw.ToolbarView(content=page)
+            view.add_top_bar(Adw.HeaderBar())
+            self.set_content(view)
+
+            keys = Gtk.EventControllerKey()
+            keys.connect("key-pressed", self._on_key)
+            self.add_controller(keys)
+
+        def _on_key(self, controller, keyval, keycode, state):
+            if keyval == Gdk.KEY_Escape:
+                self.close()
+                return True
+            return False

@@ -3,6 +3,13 @@ import sys
 from collector import get_processes
 from process_view import ProcessView
 
+_dirs = [p for p in os.environ.get("XDG_DATA_DIRS", "").split(":") if p]
+for _extra in ("/usr/share", "/usr/local/share", "/var/lib/snapd/desktop",
+               "/var/lib/flatpak/exports/share",
+               os.path.expanduser("~/.local/share/flatpak/exports/share")):
+    if _extra not in _dirs and os.path.isdir(_extra):
+        _dirs.append(_extra)
+os.environ["XDG_DATA_DIRS"] = ":".join(_dirs)
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -111,6 +118,22 @@ class ResourcesWindow(Adw.ApplicationWindow):
         self.panels["cpu"].graph.set_content_height(150)  # leave room for the list
         self.proc_view = ProcessView(self.toast)
         self.panels["cpu"].extra.append(self.proc_view)
+        self.core_tiles = []
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                           homogeneous=True, min_children_per_line=2,
+                           max_children_per_line=4,
+                           column_spacing=8, row_spacing=8)
+        for i in range(os.cpu_count() or 1):
+            label = Gtk.Label(label=f"Core {i + 1}", xalign=0,
+                              css_classes=["caption", "dim-label"])
+            graph = Graph([BLUE], 100, height=44)
+            tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            tile.append(label)
+            tile.append(graph)
+            flow.append(tile)
+            self.core_tiles.append((label, graph))
+        self.panels["cpu"].extra.prepend(Gtk.Expander(label="Per-core usage",
+                                                      child=flow))
         self.add(Panel("mem", "Memory", [PINK], max_value=100))
 
         self.gpus = read_gpus()
@@ -177,6 +200,11 @@ class ResourcesWindow(Adw.ApplicationWindow):
         if cpu_t is not None:
             sub += f"   ·   {cpu_t:.0f} °C"
         P["cpu"].update([cpu], f"{cpu:.0f} %", sub, f"{cpu:.0f} %")
+        for i, ((label, graph), (user, nice, kern, _other)) in enumerate(
+                zip(self.core_tiles, self.cpu.core_usage())):
+            core_pct = (user + nice + kern) * 100
+            graph.push(core_pct)
+            label.set_text(f"Core {i + 1}  ·  {core_pct:.0f} %")
         if self.stack.get_visible_child_name() == "cpu":
             procs = get_processes()
             self.cpu.update_process_cpu(procs)

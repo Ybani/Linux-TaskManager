@@ -1,6 +1,9 @@
 import re
 
-from gi.repository import Gio
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, Gtk
 
 SYSTEM = "System Processes"
 SYSTEM_ICON = "application-x-addon-symbolic"
@@ -52,29 +55,51 @@ def prune(alive_pids):
         if pid not in alive_pids:
             del _group_cache[pid]
 
+def find_desktop(app_id):
+    for candidate in dict.fromkeys((app_id, app_id.lower())):
+        try:
+            info = Gio.DesktopAppInfo.new(f"{candidate}.desktop")
+        except Exception:
+            info = None
+        if info:
+            return info
+    try:
+        for group in Gio.DesktopAppInfo.search(app_id):
+            for desktop_id in group:
+                info = Gio.DesktopAppInfo.new(desktop_id)
+                if info:
+                    return info
+    except Exception:
+        pass
+    return None
+
+
+def _icon_for(app_id, info):
+    theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+    if info is not None:
+        icon = info.get_icon()
+        if icon is not None:
+            themed = isinstance(icon, Gio.ThemedIcon)
+            if not themed or not hasattr(theme, "has_gicon") or theme.has_gicon(icon):
+                return icon                  # file icons and known theme icons
+    for name in (app_id, app_id.lower(), app_id.split(".")[-1].lower()):
+        if theme.has_icon(name):
+            return Gio.ThemedIcon.new(name)
+    return Gio.ThemedIcon.new("application-x-executable")
+
 
 def app_info(app_id):
     if app_id in _info_cache:
         return _info_cache[app_id]
     if app_id == SYSTEM:
-        result = (SYSTEM, SYSTEM_ICON)
+        result = (SYSTEM, Gio.ThemedIcon.new(SYSTEM_ICON))
     else:
-        result = None
-        for candidate in (app_id, app_id.lower()):
-            try:
-                info = Gio.DesktopAppInfo.new(f"{candidate}.desktop")
-            except Exception:
-                info = None
-            if info:
-                icon = "application-x-executable-symbolic"
-                gicon = info.get_icon()
-                if isinstance(gicon, Gio.ThemedIcon) and gicon.get_names():
-                    icon = gicon.get_names()[0]
-                result = (info.get_display_name(), icon)
-                break
-        if result is None:
+        info = find_desktop(app_id)
+        if info:
+            name = info.get_display_name()
+        else:
             nice = app_id.split(".")[-1].replace("-", " ").replace("_", " ")
-            result = (nice[:1].upper() + nice[1:],
-                      "application-x-executable-symbolic")
+            name = nice[:1].upper() + nice[1:]
+        result = (name, _icon_for(app_id, info))
     _info_cache[app_id] = result
     return result
