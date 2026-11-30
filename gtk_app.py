@@ -169,6 +169,8 @@ class ResourcesWindow(Adw.ApplicationWindow):
         self.panels["disk"].extra.append(self.space_label)
 
         for name in self.rates.net_rates:
+            if interface_kind(name) == "Ethernet":
+                continue
             key = f"net:{name}"
             title = f"{interface_kind(name)} ({name})"
             self.add(Panel(key, title, [TEAL, YELLOW], None, 10 * 1024))

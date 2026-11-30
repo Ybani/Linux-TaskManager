@@ -55,7 +55,7 @@ class RateMonitor:
         self._t = time.monotonic()
         self._disk = _read_disks()
         self._net = _read_net()
-        self.disk_read = self.disk_write = self.disk_busy = 0.0   # B/s, B/s, %
+        self.disk_read = self.disk_write = self.disk_busy = 0.0  # B/s, B/s, %
         self.net_rates = {name: (0.0, 0.0) for name in self._net}
 
     def update(self):
@@ -92,13 +92,21 @@ def _num(base, *names):
     return None
 
 
+def battery_health(base):
+    full = _num(base, "energy_full", "charge_full")
+    design = _num(base, "energy_full_design", "charge_full_design")
+    if full and design:
+        return full / design * 100
+    return None
+
+
 def read_battery(root="/sys/class/power_supply"):
     for base in sorted(glob.glob(os.path.join(root, "BAT*"))):
         capacity = _read(os.path.join(base, "capacity"))
         if capacity is None:
             continue
         status = _read(os.path.join(base, "status"), "Unknown")
-        volts = _num(base, "voltage_now")                          # µV
+        volts = _num(base, "voltage_now")  # µV
 
         # Laptops report either energy (µWh) or charge (µAh). Convert charge
         # to energy so every number below is in the same unit.
@@ -111,9 +119,9 @@ def read_battery(root="/sys/class/power_supply"):
                 _num(base, "charge_now"), _num(base, "charge_full"),
                 _num(base, "charge_full_design")))
 
-        power = _num(base, "power_now")                            # µW
-        if power is None:                          # some only give current
-            current = _num(base, "current_now")                    # µA
+        power = _num(base, "power_now")  # µW
+        if power is None:  # some only give current
+            current = _num(base, "current_now")  # µA
             if current is not None and volts:
                 power = current * volts / 1e6
 
@@ -128,7 +136,7 @@ def read_battery(root="/sys/class/power_supply"):
             "percent": int(capacity),
             "status": status,
             "power_w": power / 1e6 if power else None,
-            "health": full / design * 100 if full and design else None,
+            "health": battery_health(base),
             "design_wh": design / 1e6 if design else None,
             "full_wh": full / 1e6 if full else None,
             "cycles": _num(base, "cycle_count"),
@@ -213,7 +221,7 @@ def read_pressure():
     result = {}
     for resource in ("cpu", "memory", "io"):
         raw = _read(f"/proc/pressure/{resource}")
-        if raw is None:                      # old kernel, or booted with psi=0
+        if raw is None:  # old kernel, or booted with psi=0
             return None
         kinds = {}
         for line in raw.splitlines():
