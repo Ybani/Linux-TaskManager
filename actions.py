@@ -1,11 +1,11 @@
 import os
 import signal
-from models import Process
+
+import cgroups
 
 SIGNALS = {
     "TERM": signal.SIGTERM, "KILL": signal.SIGKILL,
-    "STOP": signal.SIGSTOP, "CONT": signal.SIGKILL,
-    "HUP": signal.SIGHUP, "INT": signal.SIGINT,
+    "STOP": signal.SIGSTOP, "CONT": signal.SIGCONT,
 }
 
 
@@ -25,72 +25,63 @@ def kill_process(pid, sig_name="TERM"):
         return False, f"Permission denied for PID {pid} (not your process?)"
 
 
+def kill_many(pids, sig_name="TERM"):
+    """Signal every process of an app. Returns a list of (ok, message)."""
+    return [kill_process(pid, sig_name) for pid in pids]
+
+
+def _thread_ids(pid):
+    try:
+        return [int(t) for t in os.listdir(f"/proc/{pid}/task")]
+    except OSError:
+        return [pid]
+
+
 def set_priority(pid, nice):
+    """Set the nice value of a whole process.
+
+    On Linux, setpriority() only changes ONE thread (the one whose id is the
+    PID). Browsers, Spotify, games... have dozens of threads, so we set the
+    value on every thread, otherwise most of the work would keep the old one.
+    """
     if not -20 <= nice <= 19:
         return False, "Nice value must be between -20 and 19"
+    changed = 0
     try:
-        os.setpriority(os.PRIO_PROCESS, pid, nice)
-        return True, f"Set nice of {pid} to {nice}"
-    except ProcessLookupError:
-        return False, f"Process {pid} no longer exists"
+        for tid in _thread_ids(pid):
+            try:
+                os.setpriority(os.PRIO_PROCESS, tid, nice)
+                changed += 1
+            except ProcessLookupError:
+                continue                     # that thread just ended
+        if changed == 0:
+            return False, f"Process {pid} no longer exists"
+        return True, f"Set nice of {pid} to {nice} ({changed} threads)"
     except PermissionError:
         return False, ("Permission denied (raising priority or touching "
                        "another user's process needs root)")
 
 
-SORT_KEYS = {
-    "pid": lambda p: p.pid,
-    "name": lambda p: p.name.lower(),
-    "user": lambda p: p.user,
-    "state": lambda p: p.state,
-    "cpu": lambda p: p.cpu_percent,
-    "mem": lambda p: p.mem_rss_kb,
-    "nice": lambda p: p.nice,
-    "pri": lambda p: p.priority,
-}
+def set_app_cpu_limit(units, percent_of_cpu):
+    """Cap the total CPU use of an app, or lift the cap with None.
 
-
-def sort_processes(processes, key="cpu", reverse=True):
-    return sorted(processes, key=SORT_KEYS[key], reverse=reverse)
-
-
-def search_processes(processes, query):
-    q = query.strip().lower()
-    if not q:
-        return processes
-    return [
-        p for p in processes
-        if q in p.name.lower()
-           or q in p.cmdline.lower()
-           or q in str(p.pid)
-           or q in p.user.lower()
-    ]
-
-
-def build_tree(processes):
-    by_pid = {p.pid: p for p in processes}
-    children = {}
-    for p in processes:
-        children.setdefault(p.ppid, []).append(p)
-    for kids in children.values():
-        kids.sort(key=lambda p: p.pid)
-
-    roots = [p for p in processes if p.ppid not in by_pid or p.ppid == p.pid]
-    roots.sort(key=lambda p: p.pid)
-
-    result = []
-
-    def walk(proc, prefix, is_last, is_root):
-        if is_root:
-            result.append((proc, ""))
-            child_prefix = ""
-        else:
-            result.append((proc, prefix + ("└─ " if is_last else "├─ ")))
-            child_prefix = prefix + ("   " if is_last else "│  ")
-        kids = children.get(proc.pid, [])
-        for i, kid in enumerate(kids):
-            walk(kid, child_prefix, i == len(kids) - 1, False)
-
-    for root in roots:
-        walk(root, "", True, True)
-    return result
+    `units` are the (unit, cgroup path) pairs the app's processes live in.
+    `percent_of_cpu` is a share of the WHOLE CPU, like the numbers in the
+    process list (100 = every core). Returns (ok, message).
+    """
+    mine = cgroups.unit_of(os.getpid())
+    quota = None if percent_of_cpu is None else percent_of_cpu * (os.cpu_count() or 1)
+    failures = []
+    for unit, path in units:
+        if quota is not None and mine and (mine[1] == path or mine[1].startswith(path + "/")):
+            failures.append("This task manager runs inside that app, so "
+                            "capping it would slow down this window too")
+            continue
+        ok, msg = cgroups.set_cpu_limit(unit, path, quota)
+        if not ok:
+            failures.append(msg)
+    if failures:
+        return False, failures[0]
+    if percent_of_cpu is None:
+        return True, "CPU limit removed"
+    return True, f"CPU limited to {percent_of_cpu:.0f} %"

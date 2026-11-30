@@ -9,15 +9,47 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 import apps
+import cgroups
 import details
-from actions import kill_process, set_priority
+from actions import kill_many, set_app_cpu_limit, set_priority
+from collector import PssCache
 
 N_CPU = os.cpu_count() or 1
 COL_ICON, COL_NAME, COL_USER, COL_CPU, COL_MEM, COL_PID = range(6)
 
 
 def fmt_mem(mib):
-    return f"{mib / 1024:.2f} GiB" if mib >= 1024 else f"{mib:.1f} MiB"
+    return details.fmt_kb(mib * 1024)
+
+
+class DetailsWindow(Adw.Window):
+    def __init__(self, parent, name, pid, sections):
+        super().__init__(transient_for=parent, modal=True,
+                         default_width=520, default_height=640,
+                         title=f"{name} ({pid})")
+        page = Adw.PreferencesPage()
+        for heading, rows in sections:
+            group = Adw.PreferencesGroup(title=heading)
+            for label, value in rows:
+                group.add(Adw.ActionRow(
+                    title=GLib.markup_escape_text(str(label)),
+                    subtitle=GLib.markup_escape_text(str(value)),
+                    subtitle_selectable=True))
+            page.add(group)
+
+        view = Adw.ToolbarView(content=page)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+
+    def _on_key(self, controller, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
 
 
 class ProcessView(Gtk.Box):
@@ -28,6 +60,7 @@ class ProcessView(Gtk.Box):
         self.mode = "apps"
         self.query = ""
         self.procs = []
+        self.pss = PssCache()
         self.nodes = {}
 
         self.store = Gtk.TreeStore(GObject.TYPE_OBJECT, str, str, float, float, int)
@@ -61,15 +94,11 @@ class ProcessView(Gtk.Box):
         self.end_btn = Gtk.Button(label="End Process",
                                   css_classes=["destructive-action"])
         self.end_btn.connect("clicked", lambda b: self._act("TERM", "End"))
-        kill_btn = Gtk.Button(label="Force Kill")
-        kill_btn.connect("clicked",
-                         lambda b: self._act("KILL", "Force quit", True))
-        pause_btn = Gtk.Button(label="Pause")
-        pause_btn.connect("clicked", lambda b: self._act("STOP", "Pause"))
-        resume_btn = Gtk.Button(label="Resume")
-        resume_btn.connect("clicked", lambda b: self._act("CONT", "Resume"))
+        self.kill_btn = Gtk.Button(label="Force Kill")
+        self.kill_btn.connect("clicked",
+                              lambda b: self._act("KILL", "Force quit", True))
         buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
-        for b in (pause_btn, resume_btn, kill_btn, self.end_btn):
+        for b in (self.kill_btn, self.end_btn):
             buttons.append(b)
         self.append(buttons)
 
@@ -107,6 +136,7 @@ class ProcessView(Gtk.Box):
         """Called every second with processes whose cpu_percent is filled in."""
         self.procs = procs
         apps.prune({p.pid for p in procs})
+        self.pss.refresh([p.pid for p in procs])
         self.refresh()
 
     def refresh(self):
@@ -123,10 +153,25 @@ class ProcessView(Gtk.Box):
                 or q in str(p.pid) or q in p.user.lower()
                 or q in group_name.lower())
 
-    @staticmethod
-    def _proc_values(p, icon=None):
+    def _memory_kb(self, p):
+        """Fair-share memory (PSS), or RSS where the kernel won't tell us."""
+        return self.pss.get(p.pid, p.mem_rss_kb)
+
+    def _proc_values(self, p, icon=None):
         return [icon, p.name, p.user, p.cpu_percent / N_CPU,
-                p.mem_rss_kb / 1024, p.pid]
+                self._memory_kb(p) / 1024, p.pid]
+
+    def _cpu_limit(self, members):
+        """Lowest CPU cap among an app's units, in % of the whole CPU, or None."""
+        lowest, seen = None, set()
+        for p in members:
+            unit = apps.unit_of(p.pid)
+            if unit and unit[1] not in seen:
+                seen.add(unit[1])
+                cap = cgroups.read_cpu_limit(unit[1])
+                if cap is not None and (lowest is None or cap < lowest):
+                    lowest = cap
+        return None if lowest is None else lowest / N_CPU
 
     def _build_all(self):
         procs = [p for p in self.procs if self._match(p)]
@@ -150,9 +195,12 @@ class ProcessView(Gtk.Box):
         for gid, members in groups.items():
             name, icon = apps.app_info(gid)
             gkey = ("g", gid)
+            limit = self._cpu_limit(members)
+            if limit is not None:
+                name = f"{name}  ·  limited to {limit:.0f} %"
             want[gkey] = (None, [icon, name, "",
                                  sum(p.cpu_percent for p in members) / N_CPU,
-                                 sum(p.mem_rss_kb for p in members) / 1024, 0])
+                                 sum(self._memory_kb(p) for p in members) / 1024, 0])
             for p in members:
                 want[("p", p.pid)] = (gkey, self._proc_values(p))
         return want
@@ -227,6 +275,7 @@ class ProcessView(Gtk.Box):
         model, it = selection.get_selected()
         is_group = it is not None and model.get_value(it, COL_PID) == 0
         self.end_btn.set_label("End App" if is_group else "End Process")
+        self.kill_btn.set_label("Force Kill App" if is_group else "Force Kill")
 
     def _selection(self):
         model, it = self.view.get_selection().get_selected()
@@ -253,17 +302,21 @@ class ProcessView(Gtk.Box):
             return
 
         def run():
-            done, msg = 0, ""
-            for pid in pids:
-                ok, msg = kill_process(pid, sig)
-                done += ok
+            results = kill_many(pids, sig)
+            done = sum(1 for ok, _ in results if ok)
             if len(pids) == 1:
-                self.notify(msg)
+                self.notify(results[0][1])
+            elif done == len(pids):
+                self.notify(f"{verb} {name}: all {done} processes")
             else:
-                self.notify(f"{verb} {name}: {done} of {len(pids)} processes")
+                first_error = next(msg for ok, msg in results if not ok)
+                self.notify(f"{verb} {name}: {done} of {len(pids)} processes. "
+                            f"{first_error}")
 
         if needs_confirm or (is_group and sig == "TERM"):
+            what = f"all {len(pids)} processes of {name}" if is_group else name
             self._confirm(f"{verb} {name}?",
+                          f"This will {verb.lower()} {what}. "
                           "Unsaved data may be lost.", verb, run)
         else:
             run()
@@ -278,6 +331,7 @@ class ProcessView(Gtk.Box):
                 ("end", lambda: self._act("TERM", "End")),
                 ("kill", lambda: self._act("KILL", "Force quit", True)),
                 ("nice", self._ask_priority),
+                ("limit", self._ask_cpu_limit),
                 ("details", self._show_details),
         ):
             action = Gio.SimpleAction.new(name, None)
@@ -285,16 +339,23 @@ class ProcessView(Gtk.Box):
             self.actions.add_action(action)
         self.view.insert_action_group("proc", self.actions)
 
-        self.menu = Gio.Menu()
-        for items in (
-                (("Pause", "proc.pause"), ("Resume", "proc.resume")),
-                (("End", "proc.end"), ("Force Kill", "proc.kill")),
-                (("Change Priority…", "proc.nice"), ("Details…", "proc.details")),
-        ):
-            section = Gio.Menu()
-            for label, action_name in items:
-                section.append(label, action_name)
-            self.menu.append_section(None, section)
+        def make(noun, limit_label, with_details):
+            menu = Gio.Menu()
+            sections = [
+                ((f"Pause {noun}", "proc.pause"), (f"Resume {noun}", "proc.resume")),
+                ((f"End {noun}", "proc.end"), (f"Force Kill {noun}", "proc.kill")),
+                (("Change Priority…", "proc.nice"), (limit_label, "proc.limit"))
+                + ((("Details…", "proc.details"),) if with_details else ()),
+            ]
+            for items in sections:
+                section = Gio.Menu()
+                for label, action_name in items:
+                    section.append(label, action_name)
+                menu.append_section(None, section)
+            return menu
+
+        self.menu_proc = make("Process", "Limit CPU of its App…", True)
+        self.menu_app = make("App", "Limit CPU…", False)
 
     def _on_right_click(self, gesture, n_press, x, y):
         bx, by = self.view.convert_widget_to_bin_window_coords(int(x), int(y))
@@ -303,9 +364,9 @@ class ProcessView(Gtk.Box):
             return
         self.view.get_selection().select_path(hit[0])
         _pids, _name, is_group = self._selection()
-        self.actions.lookup_action("details").set_enabled(not is_group)
 
-        popover = Gtk.PopoverMenu.new_from_model(self.menu)
+        popover = Gtk.PopoverMenu.new_from_model(
+            self.menu_app if is_group else self.menu_proc)
         popover.set_parent(self.view)
         popover.set_has_arrow(False)
         rect = Gdk.Rectangle()
@@ -375,6 +436,65 @@ class ProcessView(Gtk.Box):
         dialog.connect("response", on_response)
         dialog.present(self.get_root())
 
+    def _ask_cpu_limit(self):
+        pids, _name, _is_group = self._selection()
+        if not pids:
+            self.notify("Select a process or an app first")
+            return
+        gid = apps.group_of(pids[0])
+        if gid == apps.SYSTEM:
+            self.notify("System processes are not an app. Use Change Priority instead")
+            return
+        if not hasattr(Adw, "AlertDialog"):
+            self.notify("Limiting CPU needs libadwaita 1.5 or newer")
+            return
+
+        app_name = apps.app_info(gid)[0]
+        members = [p for p in self.procs if apps.group_of(p.pid) == gid]
+        units = list({u[1]: u for u in (apps.unit_of(p.pid) for p in members)
+                      if u}.values())
+        if not units:
+            self.notify("Could not find the control group of this app")
+            return
+        current = self._cpu_limit(members)
+
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 5)
+        scale.set_digits(0)
+        scale.set_value(round(current / 5) * 5 if current else 50)
+        scale.set_draw_value(True)
+        scale.set_value_pos(Gtk.PositionType.TOP)
+        scale.set_size_request(320, -1)
+        for mark in (5, 50, 100):
+            scale.add_mark(mark, Gtk.PositionType.BOTTOM, f"{mark} %")
+
+        state = "no limit" if current is None else f"limited to {current:.0f} %"
+        dialog = Adw.AlertDialog(
+            heading=f"Limit CPU of {app_name}",
+            body=f"Caps everything {app_name} runs ({len(members)} processes) "
+                 "at this share of the whole CPU, even when the rest of the CPU "
+                 f"is idle. 100 % means all {N_CPU} cores.\n\nNow: {state}")
+        dialog.set_extra_child(scale)
+        dialog.add_response("cancel", "Cancel")
+        if current is not None:
+            dialog.add_response("remove", "Remove Limit")
+        dialog.add_response("apply", "Apply Limit")
+        dialog.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("apply")
+        dialog.set_close_response("cancel")
+
+        def on_response(dlg, response):
+            if response == "apply":
+                _ok, msg = set_app_cpu_limit(units, scale.get_value())
+            elif response == "remove":
+                _ok, msg = set_app_cpu_limit(units, None)
+            else:
+                return
+            self.notify(f"{app_name}: {msg}")
+            self.refresh()
+
+        dialog.connect("response", on_response)
+        dialog.present(self.get_root())
+
     def _show_details(self):
         pids, name, is_group = self._selection()
         if is_group or not pids:
@@ -398,32 +518,3 @@ class ProcessView(Gtk.Box):
         dialog.set_close_response("cancel")
         dialog.connect("response", lambda d, r: callback() if r == "ok" else None)
         dialog.present(self.get_root())
-
-    class DetailsWindow(Adw.Window):
-        def __init__(self, parent, name, pid, sections):
-            super().__init__(transient_for=parent, modal=True,
-                             default_width=520, default_height=640,
-                             title=f"{name} ({pid})")
-            page = Adw.PreferencesPage()
-            for heading, rows in sections:
-                group = Adw.PreferencesGroup(title=heading)
-                for label, value in rows:
-                    group.add(Adw.ActionRow(
-                        title=GLib.markup_escape_text(str(label)),
-                        subtitle=GLib.markup_escape_text(str(value)),
-                        subtitle_selectable=True))
-                page.add(group)
-
-            view = Adw.ToolbarView(content=page)
-            view.add_top_bar(Adw.HeaderBar())
-            self.set_content(view)
-
-            keys = Gtk.EventControllerKey()
-            keys.connect("key-pressed", self._on_key)
-            self.add_controller(keys)
-
-        def _on_key(self, controller, keyval, keycode, state):
-            if keyval == Gdk.KEY_Escape:
-                self.close()
-                return True
-            return False

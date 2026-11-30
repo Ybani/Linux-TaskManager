@@ -1,6 +1,5 @@
 import glob
 import os
-import shutil
 import subprocess
 import time
 
@@ -11,7 +10,6 @@ def _read(path, default=None):
             return f.read().strip()
     except OSError:
         return default
-
 
 
 def _whole_disks():
@@ -59,6 +57,7 @@ class RateMonitor:
         self._net = _read_net()
         self.disk_read = self.disk_write = self.disk_busy = 0.0   # B/s, B/s, %
         self.net_rates = {name: (0.0, 0.0) for name in self._net}
+
     def update(self):
         now = time.monotonic()
         dt = now - self._t
@@ -81,34 +80,67 @@ class RateMonitor:
         }
         self._net = net
 
-    @property
-    def net_down(self):
-        return sum(d for d, _ in self.net_rates.values())
 
-    @property
-    def net_up(self):
-        return sum(u for _, u in self.net_rates.values())
-
-
-def disk_space(path="/"):
-    total, used, free = shutil.disk_usage(path)
-    return total, used, free
+def _num(base, *names):
+    """First of these sysfs files that holds a number, else None."""
+    for name in names:
+        raw = _read(os.path.join(base, name))
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
-
-def read_battery():
-    for base in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+def read_battery(root="/sys/class/power_supply"):
+    for base in sorted(glob.glob(os.path.join(root, "BAT*"))):
         capacity = _read(os.path.join(base, "capacity"))
         if capacity is None:
             continue
-        power = _read(os.path.join(base, "power_now"))
+        status = _read(os.path.join(base, "status"), "Unknown")
+        volts = _num(base, "voltage_now")                          # µV
+
+        # Laptops report either energy (µWh) or charge (µAh). Convert charge
+        # to energy so every number below is in the same unit.
+        now = _num(base, "energy_now")
+        full = _num(base, "energy_full")
+        design = _num(base, "energy_full_design")
+        if full is None and volts:
+            scale = volts / 1e6
+            now, full, design = (None if v is None else v * scale for v in (
+                _num(base, "charge_now"), _num(base, "charge_full"),
+                _num(base, "charge_full_design")))
+
+        power = _num(base, "power_now")                            # µW
+        if power is None:                          # some only give current
+            current = _num(base, "current_now")                    # µA
+            if current is not None and volts:
+                power = current * volts / 1e6
+
+        hours_left = None
+        if power and now is not None and full is not None:
+            if status == "Discharging":
+                hours_left = now / power
+            elif status == "Charging":
+                hours_left = (full - now) / power
+
         return {
             "percent": int(capacity),
-            "status": _read(os.path.join(base, "status"), "Unknown"),
-            "power_w": int(power) / 1e6 if power else None,
+            "status": status,
+            "power_w": power / 1e6 if power else None,
+            "health": full / design * 100 if full and design else None,
+            "design_wh": design / 1e6 if design else None,
+            "full_wh": full / 1e6 if full else None,
+            "cycles": _num(base, "cycle_count"),
+            "voltage_v": volts / 1e6 if volts else None,
+            "hours_left": hours_left,
+            "technology": _read(os.path.join(base, "technology")),
+            "model": " ".join(x for x in (_read(os.path.join(base, "manufacturer")),
+                                          _read(os.path.join(base, "model_name")))
+                              if x) or None,
+            "charge_limit": _num(base, "charge_control_end_threshold"),
         }
     return None
-
 
 
 def read_temperatures():
@@ -136,7 +168,6 @@ def cpu_temperature(temps=None):
     return None
 
 
-
 def read_gpus():
     gpus = []
     for dev in sorted(glob.glob("/sys/class/drm/card[0-9]/device")):
@@ -160,6 +191,8 @@ def read_gpus():
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return gpus
+
+
 def disk_capacity():
     total = 0
     for name in _whole_disks():
@@ -168,24 +201,24 @@ def disk_capacity():
             total += int(sectors) * 512
     return total
 
-if __name__ == "__main__":
-    monitor = RateMonitor()
-    print("Disk space (/):", [f"{x / 1e9:.1f} GB" for x in disk_space()])
-    print("Battery:", read_battery())
-    print("CPU temperature:", cpu_temperature())
-    print("All sensors:")
-    for chip, label, c in read_temperatures():
-        print(f"  {chip:<12} {label:<20} {c:.1f} °C")
-    print("GPUs:", read_gpus())
-    print()
-    try:
-        while True:
-            time.sleep(1)
-            monitor.update()
-            nets = "  ".join(
-                f"{interface_kind(n)}({n}) ↓{d / 1024:.0f} ↑{u / 1024:.0f} KB/s"
-                for n, (d, u) in monitor.net_rates.items())
-            print(f"Disk R {monitor.disk_read / 1e6:6.2f} W {monitor.disk_write / 1e6:6.2f} MB/s "
-                  f"busy {monitor.disk_busy:5.1f}%   {nets}")
-    except KeyboardInterrupt:
-        pass
+
+def read_pressure():
+    """Pressure stall information (PSI) from /proc/pressure, or None.
+
+    For cpu / memory / io it says what share of the last 10 s, 60 s and 5 min
+    tasks spent stalled, waiting for that resource:
+      "some" = at least one task was waiting,  "full" = every task was waiting.
+    Returns {"cpu": {"some": {"avg10": 0.3, "avg60": ..., "avg300": ...}, ...}, ...}
+    """
+    result = {}
+    for resource in ("cpu", "memory", "io"):
+        raw = _read(f"/proc/pressure/{resource}")
+        if raw is None:                      # old kernel, or booted with psi=0
+            return None
+        kinds = {}
+        for line in raw.splitlines():
+            kind, *fields = line.split()
+            kinds[kind] = {k: float(v) for k, v in
+                           (f.split("=") for f in fields) if k.startswith("avg")}
+        result[resource] = kinds
+    return result

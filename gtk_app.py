@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 from collector import get_processes
 from process_view import ProcessView
@@ -17,9 +18,9 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GLib, Gtk
 
 from graph import Graph
-from sensors import (RateMonitor, cpu_temperature, disk_capacity, disk_space,
+from sensors import (RateMonitor, cpu_temperature, disk_capacity,
                      interface_kind, read_battery, read_gpus,
-                     read_temperatures)
+                     read_pressure, read_temperatures)
 from stats import CpuMonitor, read_meminfo
 
 BLUE = (0.21, 0.52, 0.89)
@@ -41,6 +42,11 @@ def fmt_rate(b):
         b /= 1024
         if b < 1024 or unit == "GiB/s":
             return f"{b:.1f} {unit}"
+
+
+def fmt_hours(h):
+    minutes = int(h * 60)
+    return f"{minutes // 60} h {minutes % 60:02d} min"
 
 
 class Panel:
@@ -93,6 +99,8 @@ class ResourcesWindow(Adw.ApplicationWindow):
         self.gpus, self.gpu_keys = [], []
         self.net_keys = {}
         self.temp_rows = {}
+        self.bat_rows = {}
+        self.psi_rows = {}
         self.tick_count = 0
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
@@ -136,6 +144,19 @@ class ResourcesWindow(Adw.ApplicationWindow):
                                                       child=flow))
         self.add(Panel("mem", "Memory", [PINK], max_value=100))
 
+        if read_pressure():
+            self.add(Panel("psi", "Pressure", [BLUE, PINK, ORANGE], None, 10.0))
+            note = Gtk.Label(
+                xalign=0, wrap=True, css_classes=["dim-label"],
+                label="Pressure stall information from the kernel: how much of "
+                      "the time programs were stuck waiting instead of working. "
+                      "Near 0 % is healthy; sustained values above roughly 10 % "
+                      "usually mean the system feels slow.")
+            self.psi_list = Gtk.ListBox(css_classes=["boxed-list"],
+                                        selection_mode=Gtk.SelectionMode.NONE)
+            self.panels["psi"].extra.append(note)
+            self.panels["psi"].extra.append(self.psi_list)
+
         self.gpus = read_gpus()
         for i, gpu in enumerate(self.gpus):
             key = f"gpu{i}"
@@ -155,6 +176,10 @@ class ResourcesWindow(Adw.ApplicationWindow):
 
         if read_battery():
             self.add(Panel("battery", "Battery", [GREEN], max_value=100))
+            self.bat_list = Gtk.ListBox(
+                css_classes=["boxed-list"],
+                selection_mode=Gtk.SelectionMode.NONE)
+            self.panels["battery"].extra.append(self.bat_list)
 
         if read_temperatures():
             self.add(Panel("temp", "Temperature", [EMBER], max_value=100))
@@ -189,6 +214,53 @@ class ResourcesWindow(Adw.ApplicationWindow):
         self.stack.set_visible_child_name(key)
         self.content_page.set_title(self.panels[key].title)
 
+    PSI_ROWS = (
+        ("cpu", "Processor", "Programs ready to run but waiting for a free core"),
+        ("memory", "Memory", "Programs stalled reclaiming memory or reading swap"),
+        ("io", "Disk I/O", "Programs blocked waiting for the disk"),
+    )
+
+    def update_pressure_rows(self, psi):
+        for resource, title, subtitle in self.PSI_ROWS:
+            some = psi[resource]["some"]
+            text = (f"{some['avg10']:.1f} % now   ·   {some['avg60']:.1f} % 1 min"
+                    f"   ·   {some['avg300']:.1f} % 5 min")
+            full = psi[resource].get("full")
+            if full and resource != "cpu":
+                text += f"\nall programs stalled at once: {full['avg10']:.1f} %"
+            if resource not in self.psi_rows:
+                row = Adw.ActionRow(title=title, subtitle=subtitle)
+                label = Gtk.Label(justify=Gtk.Justification.RIGHT)
+                row.add_suffix(label)
+                self.psi_list.append(row)
+                self.psi_rows[resource] = label
+            self.psi_rows[resource].set_text(text)
+
+    def update_battery_rows(self, bat):
+        rows = []
+        if bat["health"] is not None:
+            text = f"{bat['health']:.0f} %"
+            if bat["full_wh"] and bat["design_wh"]:
+                text += f"   ({bat['full_wh']:.1f} of {bat['design_wh']:.1f} Wh when new)"
+            rows.append(("Health", "Capacity compared to when it was new", text))
+        if bat["cycles"] is not None:
+            rows.append(("Charge cycles", "", f"{bat['cycles']:.0f}"))
+        if bat["voltage_v"] is not None:
+            rows.append(("Voltage", "", f"{bat['voltage_v']:.2f} V"))
+        if bat["charge_limit"] is not None:
+            rows.append(("Charge limit", "Stops charging at this level",
+                         f"{bat['charge_limit']:.0f} %"))
+        if bat["model"] or bat["technology"]:
+            rows.append(("Battery", bat["technology"] or "", bat["model"] or "—"))
+        for title, subtitle, value in rows:
+            if title not in self.bat_rows:
+                row = Adw.ActionRow(title=title, subtitle=subtitle)
+                label = Gtk.Label()
+                row.add_suffix(label)
+                self.bat_list.append(row)
+                self.bat_rows[title] = label
+            self.bat_rows[title].set_text(value)
+
     def tick(self):
         self.tick_count += 1
         P = self.panels
@@ -205,9 +277,11 @@ class ResourcesWindow(Adw.ApplicationWindow):
             core_pct = (user + nice + kern) * 100
             graph.push(core_pct)
             label.set_text(f"Core {i + 1}  ·  {core_pct:.0f} %")
+        # Sample every tick so CPU% always covers exactly one second, even
+        # right after coming back to this page; only redraw when it is shown.
+        procs = get_processes()
+        self.cpu.update_process_cpu(procs)
         if self.stack.get_visible_child_name() == "cpu":
-            procs = get_processes()
-            self.cpu.update_process_cpu(procs)
             self.proc_view.update(procs)
 
         m = read_meminfo()
@@ -241,7 +315,7 @@ class ResourcesWindow(Adw.ApplicationWindow):
             [r.disk_busy], f"{r.disk_busy:.0f} %",
             f"Read {fmt_rate(r.disk_read)}   ·   Write {fmt_rate(r.disk_write)}",
             f"{r.disk_busy:.0f} %")
-        d_total, d_used, _free = disk_space("/")
+        d_total, d_used, _free = shutil.disk_usage("/")
         self.space_label.set_text(
             f"System partition (/): {d_used / 1e9:.1f} GB of {d_total / 1e9:.1f} GB used")
 
@@ -250,14 +324,29 @@ class ResourcesWindow(Adw.ApplicationWindow):
             P[key].update([down, up], f"↓ {fmt_rate(down)}", f"↑ {fmt_rate(up)}",
                           f"↓ {fmt_rate(down)}   ↑ {fmt_rate(up)}")
 
+        if "psi" in P:
+            psi = read_pressure()
+            if psi:
+                now = [psi[r]["some"]["avg10"] for r in ("cpu", "memory", "io")]
+                P["psi"].update(
+                    now, f"{max(now):.1f} %",
+                    "Share of the last 10 seconds that programs spent stalled. "
+                    "Blue: CPU, pink: memory, orange: disk I/O",
+                    f"CPU {now[0]:.1f} · Mem {now[1]:.1f} · I/O {now[2]:.1f} %")
+                self.update_pressure_rows(psi)
+
         if "battery" in P:
             bat = read_battery()
             if bat:
                 sub = bat["status"]
                 if bat["power_w"]:
                     sub += f"   ·   {bat['power_w']:.1f} W"
+                if bat["hours_left"] is not None:
+                    verb = "to full" if bat["status"] == "Charging" else "left"
+                    sub += f"   ·   {fmt_hours(bat['hours_left'])} {verb}"
                 P["battery"].update([bat["percent"]], f"{bat['percent']} %",
                                     sub, f"{bat['percent']} %")
+                self.update_battery_rows(bat)
 
         if "temp" in P:
             hottest = max(c for _, _, c in temps)

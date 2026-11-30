@@ -1,12 +1,8 @@
 import os
 import pwd
+import time
+from functools import lru_cache
 from models import Process
-
-STATE_NAMES = {
-    "R": "Running", "S": "Sleeping", "D": "Disk sleep",
-    "Z": "Zombie", "T": "Stopped", "t": "Tracing stop",
-    "X": "Dead", "I": "Idle",
-}
 
 
 def _parse_stat(pid):
@@ -40,21 +36,34 @@ def _parse_status(pid):
     return uid, rss_kb
 
 
-def _username(uid):
+@lru_cache(maxsize=None)
+def username(uid):
     try:
         return pwd.getpwuid(uid).pw_name
     except KeyError:
         return str(uid)
 
 
-def _cmdline(pid, fallback):
+def read_cmdline(pid):
+    """Full command line, or "" for kernel threads / unreadable processes."""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            raw = f.read()
-        text = raw.replace(b"\0", b" ").decode(errors="replace").strip()
-        return text if text else f"[{fallback}]"
+            return f.read().replace(b"\0", b" ").decode(errors="replace").strip()
     except OSError:
-        return f"[{fallback}]"
+        return ""
+
+
+# The command line almost never changes, so read it once per process
+# instead of hundreds of times every second.
+_cmd_cache = {}
+
+
+def _cached_cmdline(pid, name):
+    hit = _cmd_cache.get(pid)
+    if hit is None or hit[0] != name:        # new process (or PID reused)
+        hit = (name, read_cmdline(pid) or f"[{name}]")
+        _cmd_cache[pid] = hit
+    return hit[1]
 
 
 def get_processes():
@@ -68,20 +77,73 @@ def get_processes():
             uid, rss_kb = _parse_status(pid)
             processes.append(Process(
                 pid=pid, ppid=ppid, name=name, state=state,
-                user=_username(uid), priority=prio, nice=nice,
+                user=username(uid), priority=prio, nice=nice,
                 threads=threads, mem_rss_kb=rss_kb,
                 utime=utime, stime=stime,
-                cmdline=_cmdline(pid, name),
+                cmdline=_cached_cmdline(pid, name),
             ))
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
+    alive = {p.pid for p in processes}
+    for pid in list(_cmd_cache):
+        if pid not in alive:
+            del _cmd_cache[pid]
     return processes
 
 
-if __name__ == "__main__":
-    procs = get_processes()
-    print(f"{'PID':>7} {'PPID':>7} {'ST':<2} {'USER':<10} {'RSS(MB)':>8}  NAME")
-    for p in sorted(procs, key=lambda p: p.pid):
-        print(f"{p.pid:>7} {p.ppid:>7} {p.state:<2} {p.user:<10} "
-              f"{p.mem_rss_kb / 1024:>8.1f}  {p.name}")
-    print(f"\nTotal: {len(procs)} processes")
+def read_smaps_rollup(pid):
+    """Memory accounting of one process in kB (Pss, Private_*, Shared_*...).
+
+    Only readable for your own processes (or as root), otherwise None.
+    """
+    fields = {}
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                parts = rest.split()
+                if len(parts) == 2 and parts[1] == "kB":
+                    fields[key] = int(parts[0])
+    except OSError:
+        return None
+    return fields if "Pss" in fields else None
+
+
+class PssCache:
+    """Fair-share memory (PSS) per process, refreshed a little every tick.
+
+    Reading smaps_rollup makes the kernel walk the process's page tables, which
+    takes milliseconds for big programs. Doing it for hundreds of processes every
+    second would freeze the window, so each tick we only refresh the stalest
+    values, within a small time budget.
+    """
+    BUDGET = 0.03          # seconds of work per tick
+    MIN_AGE = 2.0          # never refresh a value younger than this
+
+    def __init__(self):
+        self._kb = {}      # pid -> kB, or None if it can't be read
+        self._stamp = {}   # pid -> when it was read
+
+    def refresh(self, pids):
+        alive = set(pids)
+        for pid in list(self._kb):
+            if pid not in alive:
+                del self._kb[pid]
+                self._stamp.pop(pid, None)
+        now = time.monotonic()
+        deadline = now + self.BUDGET
+        for pid in sorted(alive, key=lambda p: self._stamp.get(p, 0.0)):
+            if self._kb.get(pid, 0) is None:          # known unreadable
+                continue
+            if now - self._stamp.get(pid, 0.0) < self.MIN_AGE:
+                break                                  # the rest is fresher
+            if time.monotonic() > deadline:
+                break
+            info = read_smaps_rollup(pid)
+            self._kb[pid] = info["Pss"] if info else None
+            self._stamp[pid] = time.monotonic()
+
+    def get(self, pid, rss_kb):
+        """PSS in kB, or the RSS while it isn't known (yet) / not readable."""
+        value = self._kb.get(pid)
+        return rss_kb if value is None else value

@@ -1,5 +1,6 @@
 import re
 
+import cgroups
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
@@ -10,6 +11,7 @@ SYSTEM_ICON = "application-x-addon-symbolic"
 LAUNCHERS = {"gnome", "kde", "flatpak", "snap", "xfce"}
 
 _group_cache = {}
+_unit_cache = {}
 _info_cache = {}
 
 
@@ -32,28 +34,26 @@ def _app_id_from_unit(part):
     return _unescape("-".join(tokens))
 
 
-def _read_group(pid):
-    try:
-        with open(f"/proc/{pid}/cgroup") as f:
-            line = f.readline().strip()
-    except OSError:
-        return None
-    for part in line.split("::", 1)[-1].split("/"):
-        if part.startswith(("app-", "snap.")):
-            return _app_id_from_unit(part)
-    return None
+def unit_of(pid):
+    """(unit name, cgroup path) of the app a process belongs to, or None."""
+    if pid not in _unit_cache:
+        _unit_cache[pid] = cgroups.unit_of(pid)
+    return _unit_cache[pid]
 
 
 def group_of(pid):
     if pid not in _group_cache:
-        _group_cache[pid] = _read_group(pid) or SYSTEM
+        unit = unit_of(pid)
+        _group_cache[pid] = _app_id_from_unit(unit[0]) if unit else SYSTEM
     return _group_cache[pid]
 
 
 def prune(alive_pids):
-    for pid in list(_group_cache):
-        if pid not in alive_pids:
-            del _group_cache[pid]
+    for cache in (_group_cache, _unit_cache):
+        for pid in list(cache):
+            if pid not in alive_pids:
+                del cache[pid]
+
 
 def find_desktop(app_id):
     for candidate in dict.fromkeys((app_id, app_id.lower())):

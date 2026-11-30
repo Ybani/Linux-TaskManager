@@ -1,8 +1,8 @@
 import os
-import pwd
 import time
 
-CLK_TCK = os.sysconf("SC_CLK_TCK")
+from collector import read_cmdline, read_smaps_rollup, username
+from stats import CLK_TCK
 
 POLICIES = {
     os.SCHED_OTHER: "SCHED_OTHER (normal)",
@@ -38,9 +38,9 @@ def fmt_cpu(seconds):
     return f"{seconds:.2f} s" if seconds < 60 else fmt_duration(seconds)
 
 
-def _read(path):
+def _comm(pid):
     try:
-        with open(path) as f:
+        with open(f"/proc/{pid}/comm") as f:
             return f.read().strip()
     except OSError:
         return None
@@ -72,13 +72,9 @@ def _boot_time():
 
 def _user(fields):
     try:
-        uid = int(fields["Uid"].split()[0])
+        return username(int(fields["Uid"].split()[0]))
     except (KeyError, ValueError, IndexError):
         return "unknown"
-    try:
-        return pwd.getpwuid(uid).pw_name
-    except KeyError:
-        return str(uid)
 
 
 def _link(path):
@@ -106,7 +102,7 @@ def get_details(pid):
     priority, nice = int(rest[15]), int(rest[16])
     started = _boot_time() + int(rest[19]) / CLK_TCK
 
-    parent = _read(f"/proc/{ppid}/comm") or "?"
+    parent = _comm(ppid) or "?"
     try:
         n_fds = str(len(os.listdir(f"/proc/{pid}/fd")))
     except OSError:
@@ -120,11 +116,15 @@ def get_details(pid):
     except OSError:
         cpus = "n/a"
 
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
-    except OSError:
-        cmd = ""
+    cmd = read_cmdline(pid)
+
+    roll = read_smaps_rollup(pid)
+    if roll:
+        fair = fmt_kb(roll["Pss"])
+        private = fmt_kb(roll.get("Private_Clean", 0) + roll.get("Private_Dirty", 0))
+        shared = fmt_kb(roll.get("Shared_Clean", 0) + roll.get("Shared_Dirty", 0))
+    else:
+        fair = private = shared = "n/a (not your process)"
 
     return [
         ("General", [
@@ -150,9 +150,12 @@ def get_details(pid):
         ]),
         ("Memory", [
             ("Resident (RAM in use)", fmt_kb(_kb(st, "VmRSS"))),
-            ("   of which private", fmt_kb(_kb(st, "RssAnon"))),
+            ("   of which anonymous (heap, stack)", fmt_kb(_kb(st, "RssAnon"))),
             ("   of which file-backed", fmt_kb(_kb(st, "RssFile"))),
-            ("   of which shared", fmt_kb(_kb(st, "RssShmem"))),
+            ("   of which shared memory", fmt_kb(_kb(st, "RssShmem"))),
+            ("Fair share (PSS)", fair),
+            ("   private: only this process", private),
+            ("   shared with other processes", shared),
             ("Virtual (address space)", fmt_kb(_kb(st, "VmSize"))),
             ("Swapped out", fmt_kb(_kb(st, "VmSwap"))),
         ]),
@@ -163,10 +166,3 @@ def get_details(pid):
             ("Command line", cmd or "(kernel thread)"),
         ]),
     ]
-
-
-if __name__ == "__main__":
-    for title, rows in get_details(os.getpid()):
-        print(f"\n{title}")
-        for label, value in rows:
-            print(f"  {label:<26} {value}")
